@@ -164,167 +164,100 @@ def compute_pca_covariance_matrix(returns_data, permnos, current_date,
                                   two_stage=True, include_idiosyncratic=True,
                                   verbose=False):
     """
-    Compute PCA-based covariance matrix using statistical factors
+    Two-stage PCA covariance estimate (Week 9 notes, "Volatility
+    Heterogeneity and Two-Stage PCA"), in the units of the returns.
+
+    R is the n x T matrix of de-meaned daily excess returns over the
+    lookback window (stocks with at least half the days; missing days = 0).
+
+    Stage 1:  R = U S V'.  Residuals E = R - U_k S_k V_k' and idiosyncratic
+              variances s_i^2 = sum_t E_it^2 / (T - 1), floored at 1% of
+              their median.
+    Stage 2:  W = diag(1 / s_i).  W R = U~ S~ V~'.
+              Loadings          B = W^-1 U~_k                   (n x k)
+              Factor returns    F = S~_k V~_k'                  (k x T)
+              so that R ~ B F.
+    Covariance
+              Sigma = B Cov(F) B' + D
+              Cov(F) = F F' / (T - 1)
+              D = diag of the residual variances of R - B F.
+
+    two_stage=False skips stage 2 (B = U_k, F = S_k V_k').
+    Stocks without enough history get zero loadings and the average
+    variance of the others.
 
     Args:
-        returns_data: DataFrame with daily returns
+        returns_data: DataFrame with daily returns (permno, date, exret)
         permnos: List of permnos for the universe
-        current_date: Date for covariance estimation
-        n_factors: Number of principal components (default: 10)
-        lookback_days: Lookback period (default: 252)
-        two_stage: Use two-stage weighted PCA (default: True)
-        include_idiosyncratic: Add idiosyncratic variance (default: True)
+        current_date: Date for covariance estimation (data strictly before it)
+        n_factors: k, number of factors
+        lookback_days: Lookback period in calendar days
+        two_stage: Use the two-stage (idiosyncratic-volatility weighted) PCA
+        include_idiosyncratic: Add D
         verbose: Print diagnostic information
 
     Returns:
-        cov_matrix: PCA-based covariance matrix
+        cov_matrix: n x n covariance of daily returns, ordered as permnos
         permnos_out: List of permnos
     """
     if isinstance(current_date, str):
         current_date = pd.to_datetime(current_date)
 
-    if verbose:
-        print(f"\nComputing PCA covariance for {current_date.date()}")
-        print(f"Universe size: {len(permnos)} stocks")
-        print(f"PCA factors: {n_factors}")
-
-    # Get historical data
     start_date = current_date - pd.Timedelta(days=lookback_days)
-    historical_data = returns_data[
+    hist = returns_data[
         (returns_data['date'] >= start_date) &
         (returns_data['date'] < current_date) &
         (returns_data['permno'].isin(permnos))
-    ].copy()
-
-    if len(historical_data) == 0:
+    ]
+    if len(hist) == 0:
         print(f"Warning: No historical data for {current_date.date()}")
         return None, None
 
-    # Handle duplicates
-    historical_data = historical_data.groupby(['date', 'permno'])['exret'].mean().reset_index()
-
-    # Pivot to get returns matrix
-    returns_pivot = historical_data.pivot(index='date', columns='permno', values='exret')
-    returns_pivot = returns_pivot.reindex(columns=permnos)
-
-    # Remove stocks with too many missing values
-    missing_pct = returns_pivot.isna().sum() / len(returns_pivot)
-    valid_stocks = missing_pct[missing_pct < 0.5].index
-    returns_clean = returns_pivot[valid_stocks].dropna(how='all', axis=0)
-
-    if verbose:
-        print(f"Historical data: {returns_clean.shape[0]} days")
-        print(f"Stocks with sufficient data: {returns_clean.shape[1]}")
-
-    # PCA requires n_components <= min(n_samples, n_features)
-    n_samples, n_features = returns_clean.shape
-    max_components = min(n_samples, n_features) - 1
-
-    if n_factors > max_components:
+    pivot = (hist.groupby(['date', 'permno'])['exret'].mean().astype(float)
+             .unstack().reindex(columns=permnos))
+    valid = pivot.columns[pivot.notna().mean() >= 0.5]
+    X = pivot[valid].dropna(how='all').fillna(0.0).to_numpy(dtype=float).T    # n x T
+    n, T = X.shape
+    k = min(n_factors, min(n, T) - 1)
+    if k < 1:
         if verbose:
-            print(f"Warning: Requested {n_factors} factors but only {max_components} available")
-            print(f"  (n_samples={n_samples}, n_features={n_features})")
-        n_factors = max(1, max_components)
-        if verbose:
-            print(f"Reducing to {n_factors} factors")
-
-    if n_factors < 1:
-        if verbose:
-            print("Error: Cannot compute PCA with less than 1 factor")
+            print("Error: not enough data for a factor model")
         return None, None
+    X = X - X.mean(axis=1, keepdims=True)
 
-    # Fill remaining NaN with 0
-    returns_clean = returns_clean.fillna(0)
+    # Stage 1
+    U, s, Vt = np.linalg.svd(X, full_matrices=False)
+    E1 = X - (U[:, :k] * s[:k]) @ Vt[:k]
+    sig = np.sqrt((E1 ** 2).sum(axis=1) / (T - 1))
+    sig = np.maximum(sig, 0.01 * np.median(sig))
 
-    # Standardize returns
-    scaler = StandardScaler()
-    returns_scaled = scaler.fit_transform(returns_clean)
-    returns_scaled = np.asarray(returns_scaled, dtype=np.float64)
-
-    # Perform PCA
     if two_stage:
-        # Stage 1: Initial PCA
-        pca_stage1 = PCA(n_components=n_factors)
-        pca_stage1.fit(returns_scaled)
-
-        # Compute residuals using SVD
-        U_full, S_full, Vt_full = np.linalg.svd(returns_scaled, full_matrices=False)
-        U_m = U_full[:, :n_factors]
-        S_m = np.diag(S_full[:n_factors])
-        V_m = Vt_full[:n_factors, :].T
-
-        # Reconstruct systematic component
-        R_systematic = U_m @ S_m @ V_m.T
-
-        # Compute residuals
-        E = returns_scaled - R_systematic
-
-        # Calculate idiosyncratic std dev
-        idio_std = np.std(E, axis=0)
-        idio_std = np.where(idio_std > 1e-10, idio_std, 1.0)
-
-        # Stage 2: Weighted PCA
-        W_diag = 1.0 / idio_std
-        returns_weighted = returns_scaled * W_diag[np.newaxis, :]
-
-        pca = PCA(n_components=n_factors)
-        pca.fit(returns_weighted)
-
-        # Transform loadings back
-        loadings_weighted = pca.components_.T
-        loadings = loadings_weighted * idio_std[:, np.newaxis]
+        # Stage 2: SVD of W R, W = diag(1 / sig)
+        U2, s2, Vt2 = np.linalg.svd(X / sig[:, None], full_matrices=False)
+        B = U2[:, :k] * sig[:, None]
+        F = s2[:k, None] * Vt2[:k]
     else:
-        # Standard PCA
-        pca = PCA(n_components=n_factors)
-        pca.fit(returns_scaled)
-        loadings = pca.components_.T
+        B = U[:, :k]
+        F = s[:k, None] * Vt[:k]
 
-    if verbose:
-        print(f"Variance explained: {pca.explained_variance_ratio_.sum():.2%}")
-
-    # Create factor covariance matrix
-    avg_return_var = returns_pivot[valid_stocks].var().mean()
-    F = np.diag(pca.explained_variance_) * avg_return_var
-
-    # Create full loadings matrix for all permnos
-    n_stocks = len(permnos)
-    B_full = np.zeros((n_stocks, n_factors))
-
-    for i, permno in enumerate(permnos):
-        if permno in valid_stocks:
-            idx_clean = list(valid_stocks).index(permno)
-            B_full[i, :] = loadings[idx_clean, :]
-
-    # Compute systematic covariance
-    systematic_cov = B_full @ F @ B_full.T
-
-    # Add idiosyncratic variance
+    cov_F = F @ F.T / (T - 1)
+    D = ((X - B @ F) ** 2).sum(axis=1) / (T - 1)
+    Sigma_valid = B @ cov_F @ B.T
     if include_idiosyncratic:
-        # Compute factor scores and residuals
-        factors = returns_scaled @ loadings
-        R_systematic = factors @ loadings.T
-        E_scaled = returns_scaled - R_systematic
-        idio_var_scaled = np.var(E_scaled, axis=0, ddof=1)
+        Sigma_valid = Sigma_valid + np.diag(D)
 
-        # Transform back to original scale
-        stock_stds = scaler.scale_
-        idio_var_original = idio_var_scaled * (stock_stds ** 2)
-
-        # Map to all stocks
-        D_diag = np.zeros(n_stocks)
-        for i, permno in enumerate(permnos):
-            if permno in valid_stocks:
-                idx_clean = list(valid_stocks).index(permno)
-                D_diag[i] = idio_var_original[idx_clean]
-            else:
-                D_diag[i] = avg_return_var
-
-        cov_matrix = systematic_cov + np.diag(D_diag)
-    else:
-        cov_matrix = systematic_cov
+    # Full universe: stocks without history get zero loadings and the
+    # average variance
+    pos = {p: i for i, p in enumerate(permnos)}
+    idx = np.array([pos[p] for p in valid])
+    avg_var = float(np.mean((X ** 2).sum(axis=1) / (T - 1)))
+    cov_matrix = np.diag(np.full(len(permnos), avg_var))
+    cov_matrix[np.ix_(idx, idx)] = Sigma_valid
 
     if verbose:
-        print(f"Mean variance: {np.diag(cov_matrix).mean():.6f}")
+        share = np.trace(B @ cov_F @ B.T) / np.trace(Sigma_valid)
+        print(f"Two-stage PCA: n={n} T={T} k={k}  systematic share of variance {share:.1%}  "
+              f"mean daily vol {np.sqrt(np.diag(Sigma_valid)).mean():.4f}")
 
     return cov_matrix, permnos
 
@@ -430,7 +363,7 @@ def stage_all(umd, conn, trade_end=None, cost_bps=0.0, stratified=True,
     summary = {
         'weights': {}, 'permnos': {}, 'daily_returns': [],
         'dates': [], 'w_a_corr': [], 'benchmark_returns': [], 'rf_returns': [],
-        'daily_turnover': []
+        'daily_turnover': [], 'n_names': []
     }
 
     # Trading cost: cost_bps per dollar traded (buys and sells, i.e. 2 TO),
@@ -578,6 +511,7 @@ def stage_all(umd, conn, trade_end=None, cost_bps=0.0, stratified=True,
             holding_dates = sorted(holding_period_data['date'].unique())
             w_vec = np.nan_to_num(np.asarray(weights, dtype=float))
             gross = np.abs(w_vec).sum()
+            n_names = names_held(w_vec)
             ret_tbl = (holding_period_data.groupby(['date', 'permno'])['ret'].first()
                        .unstack().reindex(columns=permnos_cov))
             if drifted_w is None:
@@ -597,6 +531,7 @@ def stage_all(umd, conn, trade_end=None, cost_bps=0.0, stratified=True,
                 summary['daily_returns'].append(daily_ret)
                 summary['dates'].append(hold_date_str)
                 summary['daily_turnover'].append(day_to)
+                summary['n_names'].append(n_names)
 
                 # Drift over the day, then the trade back to w at the close
                 r = np.nan_to_num(ret_tbl.loc[hold_date].to_numpy(dtype=float))
@@ -655,6 +590,7 @@ def stage_all(umd, conn, trade_end=None, cost_bps=0.0, stratified=True,
             summary['rf_returns'].append(0.0)
             summary['dates'].append(dt_str)
             summary['daily_turnover'].append(np.nan)
+            summary['n_names'].append(np.nan)
 
     print("="*80)
     print(f"Completed processing {len(summary['dates'])} dates")
@@ -674,7 +610,8 @@ def stage_all(umd, conn, trade_end=None, cost_bps=0.0, stratified=True,
                 'return': summary['daily_returns'],
                 'benchmark': summary['benchmark_returns'],
                 'rf': summary['rf_returns'],
-                'daily_turnover': summary['daily_turnover']
+                'daily_turnover': summary['daily_turnover'],
+                'n_names': summary['n_names']
             })
         },
         'long_only': LONG_ONLY
@@ -717,6 +654,21 @@ def calculate_sharpe_ratio(portfolio_returns, benchmark_returns, long_only, rf_r
     std_excess = excess_returns.std() * np.sqrt(252)
     sharpe = mean_excess / std_excess if std_excess > 0 else 0
     return sharpe
+
+
+def names_held(weights):
+    """Number of names in a book: |w_i| above 1e-4 of the gross book
+    sum|w| (the optimizer leaves residual weights of order 1e-8)."""
+    w = np.abs(np.nan_to_num(np.asarray(weights, dtype=float)))
+    g = w.sum()
+    return int((w > 1e-4 * g).sum()) if g > 0 else 0
+
+
+def avg_names(returns_ts):
+    """Average number of names held per day ('n/a' without an n_names column)."""
+    if 'n_names' not in returns_ts.columns or returns_ts['n_names'].isna().all():
+        return "n/a"
+    return f"{returns_ts['n_names'].mean():.1f}"
 
 
 def turnover_pct(turnover, weights):
@@ -820,7 +772,8 @@ def print_performance_summary(results, long_only=None):
             'Win Rate': f"{win_rate*100:.1f}%",
             'Avg Turnover': avg_to,
             'Max Turnover': max_to,
-            'Ann. Turnover': ann_to
+            'Ann. Turnover': ann_to,
+            'Avg Names': avg_names(returns_ts)
         })
 
     summary_df = pd.DataFrame(summary_data)
@@ -912,6 +865,7 @@ def print_performance_summary(results, long_only=None):
                 'Calmar': f"{monthly_calmar:.3f}",
                 'Avg Daily Turnover': turnover_str,
                 'Holding Period (days)': holding_str,
+                'Avg Names': avg_names(month_data),
                 'Best Day': f"{best_day*100:.2f}%",
                 'Worst Day': f"{worst_day*100:.2f}%",
                 'Days': len(month_returns)
@@ -970,6 +924,7 @@ def print_performance_summary(results, long_only=None):
                 'Calmar': '=' * 6,
                 'Avg Daily Turnover': '=' * 18,
                 'Holding Period (days)': '=' * 20,
+                'Avg Names': '=' * 9,
                 'Best Day': '=' * 8,
                 'Worst Day': '=' * 9,
                 'Days': '=' * 4
@@ -986,6 +941,7 @@ def print_performance_summary(results, long_only=None):
                 'Calmar': f"{cumulative_calmar:.3f}",
                 'Avg Daily Turnover': cum_turnover_str,
                 'Holding Period (days)': cum_holding_str,
+                'Avg Names': avg_names(returns_ts),
                 'Best Day': f"{cumulative_best*100:.2f}%",
                 'Worst Day': f"{cumulative_worst*100:.2f}%",
                 'Days': len(all_returns)
@@ -995,7 +951,8 @@ def print_performance_summary(results, long_only=None):
 
             # Reorder columns to group risk-adjusted metrics together
             column_order = ['Month', 'Return', 'Daily StdDev', 'Sharpe', 'Info Ratio', 'Sortino', 'Calmar',
-                          'Avg Daily Turnover', 'Holding Period (days)', 'Best Day', 'Worst Day', 'Days']
+                          'Avg Daily Turnover', 'Holding Period (days)', 'Avg Names',
+                          'Best Day', 'Worst Day', 'Days']
             monthly_df = monthly_df[column_order]
 
             print("\n" + monthly_df.to_string(index=False))

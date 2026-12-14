@@ -1,0 +1,6 @@
+
+# OLS, [1995-01-01, 1999-12-31]
+python signal_mvo_backtest.py --start 1995-01-01 --end 1999-12-31 --risk-aversion 75.0 --l2-penalty 1.0 --winsorize --cov-factors 60 --engine pcr --pcr-components 50 --cost 2.5
+
+# gradient boosting, [1995-01-01, 1999-12-31]
+python signal_mvo_backtest.py --start 1995-01-01 --end 1999-12-31 --risk-aversion 75.0 --l2-penalty 1.0 --winsorize --cov-factors 60 --engine pcr --pcr-components 50 --cost 2.5 --engine gradientboosting --gb-learning-rate 0.1 --gb-depth 4
